@@ -1202,7 +1202,42 @@ const ENGINE_CONFIG = {
   mpuExclusionExtraBatches: ['DBS2601'],
   mpuExclusionStartsAtBatch: 2606,
   totalCreditsRequired: 90,
+  // College regulation on termination of studies (any one, or a combination):
+  //  I.   GPA below 2.0 for 3 consecutive semesters.
+  //  II.  Retaking the same course for more than 3 times.
+  //  III. Exceeding the maximum candidature allowed to complete the programme.
+  // II counts RETAKES (a repeat in a later semester) — a same-semester resit
+  // is not a retake. A subject still failing after 3 retakes is flagged; the
+  // early warning shows when 2 retakes have failed and the subject is still
+  // outstanding.
+  maxRetakesPerSubject: 3,
+  // III: the maximum candidature is twice the normal programme length —
+  // 2 years for business studies (DBS), so 4 years; 2.5 years for engineering
+  // (5 years), which belongs to the School of Engineering tracker, not this
+  // one. Counted on the Jan/Jun/Oct term calendar from the intake term, so
+  // 4 years = 12 semesters.
+  programmeYears: { DBS: 2 },
+  candidatureMultiplier: 2,
+  termsPerYear: 3,
 };
+
+// The longest a student of this batch may take, from the batch code (DBS2401
+// = programme DBS, intake January 2024). null when the programme isn't one
+// the config knows, so an unfamiliar batch code can never be flagged by guess.
+function getCandidatureLimit(batch, config = ENGINE_CONFIG) {
+  const m = String(batch || '').match(/^([A-Za-z]+)(\d{2})(\d{2})$/);
+  if (!m) return null;
+  const programmeYears = (config.programmeYears || {})[m[1].toUpperCase()];
+  const intakeMonth = Number(m[3]);
+  if (!programmeYears || intakeMonth < 1 || intakeMonth > 12) return null;
+  const maxYears = programmeYears * (config.candidatureMultiplier || 2);
+  return {
+    maxYears,
+    maxSemesters: Math.round(maxYears * (config.termsPerYear || 3)),
+    intakeYear: 2000 + Number(m[2]),
+    intakeMonth,
+  };
+}
 
 function shouldExcludeMPU(batch, config = ENGINE_CONFIG) {
   if ((config.mpuExclusionExtraBatches || []).includes(batch)) return true;
@@ -1360,7 +1395,11 @@ function withoutNetting(r) {
   return { ...r, removedGradePoints: 0, resolvesPriorAttempt: false, stillFailing: false, keptHigherPriorGrade: false };
 }
 
-function computeStudentSummary(allRecords, config = ENGINE_CONFIG) {
+// ctx (optional): { status, now } — only the termination check on maximum
+// candidature uses it. status is the student's status ('withdrawn' and
+// 'graduated' are never flagged); now is the date to measure from (today when
+// left out). Everything else in the summary is independent of both.
+function computeStudentSummary(allRecords, config = ENGINE_CONFIG, ctx = {}) {
   const setAside = getSetAsideRecords(allRecords);
   const records = allRecords.filter(r => !setAside.has(r)).map(r => r.referral === true ? withoutNetting(r) : r);
   const setAsideById = {};
@@ -1535,9 +1574,13 @@ function computeStudentSummary(allRecords, config = ENGINE_CONFIG) {
   const eligibility = totalCumCtInclMPU === config.totalCreditsRequired && repeatCount === 0
     ? 'Eligible' : 'Not Eligible';
 
-  // Termination triggers: GPA below 2.00 in 3 consecutive semesters, or the
-  // same subject failed in 3 different semesters.
+  // Termination triggers — the College's three grounds (see ENGINE_CONFIG):
+  // I. GPA below 2.00 in 3 consecutive semesters.
+  // II. Retaking the same subject more than 3 times.
+  // III. Exceeding the maximum candidature.
+  // terminationWarnings is the softer early warning for II (2 retakes failed).
   const terminationTriggers = [];
+  const terminationWarnings = [];
   let lowRun = [];
   for (const sem of semesters) {
     const g = gpaBySemester[sem];
@@ -1548,18 +1591,54 @@ function computeStudentSummary(allRecords, config = ENGINE_CONFIG) {
       lowRun = [];
     }
   }
-  const failedSemestersBySubject = {};
+  // II. A retake is a repeat in a LATER semester than the subject's first
+  // sitting; a failed sitting in the same semester (a resit) is not one, so
+  // semesters are counted, never sittings. A failed retake is a failed
+  // sitting in a semester after the first. Three failed retakes means the
+  // student would need a 4th — more than the 3 allowed — so that is the
+  // trigger, and it stays even if a later sitting passed (the subject was
+  // still retaken that many times). The early warning shows at 2 failed
+  // retakes, but only while the subject is still outstanding.
+  const retakeLimit = config.maxRetakesPerSubject ?? 3;
+  const sittingSemesters = {};
   for (const r of records) {
-    if (r.achievement === 'Fail') (failedSemestersBySubject[r.subjectCode] = failedSemestersBySubject[r.subjectCode] || new Set()).add(r.semester);
+    const e = sittingSemesters[r.subjectCode] = sittingSemesters[r.subjectCode] || { first: Infinity, failed: new Set() };
+    e.first = Math.min(e.first, r.semester);
+    if (r.achievement === 'Fail') e.failed.add(r.semester);
   }
-  for (const [subject, sems] of Object.entries(failedSemestersBySubject)) {
-    if (sems.size >= 3) terminationTriggers.push(`Failed ${subject} in ${sems.size} different semesters (Sem ${[...sems].sort((a, b) => a - b).join(', ')})`);
+  for (const [subject, e] of Object.entries(sittingSemesters)) {
+    const failedRetakes = [...e.failed].filter(sem => sem > e.first).length;
+    if (!failedRetakes) continue;
+    const retakeSems = [...e.failed].filter(sem => sem > e.first).sort((a, b) => a - b).join(', ');
+    const detail = `${subject}: ${failedRetakes} failed ${failedRetakes === 1 ? 'retake' : 'retakes'} (Sem ${retakeSems}) after the original sitting in Sem ${e.first}`;
+    if (failedRetakes >= retakeLimit) {
+      terminationTriggers.push(`${detail} — retaking more than ${retakeLimit} times`);
+    } else if (failedRetakes === retakeLimit - 1 && unresolvedSubjects.includes(subject)) {
+      terminationWarnings.push(`${detail} — one more failed retake triggers termination`);
+    }
+  }
+
+  // III. Maximum candidature: twice the normal programme length, counted in
+  // terms from the intake term. Not applied to a student who has already
+  // finished (eligible or graduated) or withdrawn — there is nothing left to
+  // exceed. Measured from today (or ctx.now), so it only ever appears once the
+  // calendar passes the limit; it reads no stored field and writes nothing.
+  if (records.length && eligibility !== 'Eligible' && ctx.status !== 'withdrawn' && ctx.status !== 'graduated') {
+    const lim = getCandidatureLimit(records[0].batch, config);
+    if (lim) {
+      const now = ctx.now || new Date();
+      const currentSem = termNumber(now.getFullYear(), now.getMonth() + 1) - termNumber(lim.intakeYear, lim.intakeMonth) + 1;
+      if (currentSem > lim.maxSemesters) {
+        const monthName = MONTH_NAMES[lim.intakeMonth - 1];
+        terminationTriggers.push(`Exceeded the maximum candidature of ${lim.maxYears} years (${lim.maxSemesters} semesters from the ${monthName.charAt(0).toUpperCase() + monthName.slice(1)} ${lim.intakeYear} intake) — now in Sem ${currentSem}`);
+      }
+    }
   }
 
   return {
     totalCumGradePoint, totalCumGradePointExclRepeat, totalCumCt, totalCumCtExclRepeat,
     totalCumCtInclMPU, gpaBySemester, creditHoursBySemester, gpaStatusById, autoNetById, cgpaTemporary, cgpaFinal, eligibility,
-    repeatCount, pendingRetakeSubjects, pendingResitSubjects, terminationTriggers, semesters, setAsideById,
+    repeatCount, pendingRetakeSubjects, pendingResitSubjects, terminationTriggers, terminationWarnings, semesters, setAsideById,
   };
 }
 
@@ -2451,7 +2530,7 @@ function renderIntakeView() {
   const allStudents = getStudentsInBatch(state.batch);
   const filter = document.getElementById('status-filter').value;
   const students = filter === 'all' ? allStudents : allStudents.filter(s => s.status === filter);
-  const rows = students.map(s => ({ ...s, summary: computeStudentSummary(s.records) }));
+  const rows = students.map(s => ({ ...s, summary: computeStudentSummary(s.records, undefined, { status: s.status }) }));
 
   const eligibleCount = rows.filter(r => r.summary.eligibility === 'Eligible').length;
   const avgCgpa = rows.length ? round2(sum(rows.map(r => ({ v: r.summary.cgpaFinal || 0 })), 'v') / rows.length) : 0;
@@ -2484,7 +2563,7 @@ function renderIntakeView() {
       <th>Total Cum Ct (incl. MPU)</th>
       ${semCols.map(n => `<th>GPA Sem ${n}</th>`).join('')}
       <th class="highlight">CGPA Temp.</th><th>CGPA Final</th>
-      <th>Eligibility</th><th>Pending resit</th><th>Pending retake</th><th>Termination trigger</th><th>Yet to be taken</th>
+      <th>Eligibility</th><th>Pending resit</th><th>Pending retake</th><th style="min-width:240px">Termination trigger</th><th>Yet to be taken</th>
     </tr>`;
 
   const tbody = rows.map(r => {
@@ -2508,7 +2587,10 @@ function renderIntakeView() {
       <td>${pill}</td>
       <td>${s.pendingResitSubjects.length ? escapeHtml(s.pendingResitSubjects.join(', ')) : '–'}</td>
       <td>${s.pendingRetakeSubjects.length ? escapeHtml(s.pendingRetakeSubjects.join(', ')) : '–'}</td>
-      <td>${s.terminationTriggers.length ? s.terminationTriggers.map(t => `<span class="pill warn" style="display:block;margin-bottom:2px;white-space:normal">⚠ ${escapeHtml(t)}</span>`).join('') : '–'}</td>
+      <td>${(s.terminationTriggers.length || s.terminationWarnings.length)
+        ? s.terminationTriggers.map(t => `<span class="pill warn" style="display:block;margin-bottom:2px;white-space:normal;border-radius:10px">⚠ ${escapeHtml(t)}</span>`).join('')
+          + s.terminationWarnings.map(t => `<span class="pill gold" style="display:block;margin-bottom:2px;white-space:normal;border-radius:10px">• Watch: ${escapeHtml(t)}</span>`).join('')
+        : '–'}</td>
       <td>${yetToTake.length ? `<div class="cell-scroll" title="${yetToTake.length} subjects">${escapeHtml(yetToTake.join(', '))}</div>` : '–'}</td>
     </tr>`;
   }).join('');
@@ -2586,7 +2668,7 @@ function renderStudentView() {
   const records = getStudentRecords(state.studentId).sort((a, b) => a.semester - b.semester || a.subjectCode.localeCompare(b.subjectCode) || sittingOrder(a) - sittingOrder(b));
   if (!records.length) { setView('intake'); return; }
   const { name, batch } = records[0];
-  const s = computeStudentSummary(records);
+  const s = computeStudentSummary(records, undefined, { status: Store.getStatus(state.studentId) });
   studentPendingResit = new Set(s.pendingResitSubjects);
   studentGpaStatus = s.gpaStatusById;
   studentAutoNet = s.autoNetById;
@@ -2630,6 +2712,7 @@ function renderStudentView() {
     <div class="stat-card"><div class="label">Subjects sat more than once</div><div class="value">${multiAttemptSubjects.length}${multiAttemptSubjects.length ? ' — ' + multiAttemptSubjects.join(', ') : ''}</div></div>
     <div class="stat-card"><div class="label">Subjects yet to be taken</div><div class="value">${yetToTake.length}</div>${yetToTake.length ? `<div class="stat-list" tabindex="0">${yetToTake.map(escapeHtml).join(', ')}</div>` : ''}</div>
     ${s.terminationTriggers.length ? `<div class="stat-card" style="border-color:var(--warn)"><div class="label" style="color:var(--warn)">⚠ Termination trigger</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationTriggers.map(escapeHtml).join('<br>')}</div></div>` : ''}
+    ${s.terminationWarnings.length ? `<div class="stat-card" style="border-color:var(--gold)"><div class="label" style="color:var(--gold)">• Termination watch</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationWarnings.map(escapeHtml).join('<br>')}</div></div>` : ''}
   `;
 
   // Grouped by semester, each group closed by a GPA line built from the
@@ -2911,6 +2994,22 @@ function renderAuditView() {
       ${isAdmin() ? `<p style="margin-top:10px"><button class="btn small primary" id="mark-all-retake">Mark all ${unflagged.length} as needing retake</button></p>` : '<p class="note">An admin can mark these.</p>'}
     </div>` : '';
   document.getElementById('audit-list').innerHTML = attentionHtml + `
+    <div class="audit-item">
+      <strong>Termination triggers now follow the College regulation</strong><span class="tag">Changed</span>
+      <p>The regulation gives three grounds, and the app now checks all three. <strong>I.</strong> GPA below 2.00
+      for 3 consecutive semesters (unchanged). <strong>II.</strong> Retaking the same course more than 3 times:
+      a <em>retake</em> is a repeat in a later semester (a same-semester resit does not count), and a subject
+      still failing after 3 retakes is flagged. This replaces the earlier rule, which flagged a subject
+      failed in 3 different semesters, which is one retake earlier than the regulation. When 2
+      retakes of a subject have failed and it is still outstanding, a softer <em>Termination watch</em> shows
+      (intake table, student page, both exports) saying one more failed retake triggers termination.
+      <strong>III.</strong> Exceeding the maximum candidature: twice the programme length, which is 2 years for
+      business studies so 4 years, counted from the intake term on the January / June / October calendar
+      (12 semesters). It is measured from today's date, is not applied to students who are eligible, Graduated
+      or Withdrawn, and does not read or change any stored field. For engineering (2.5 years, so 5 years) the
+      limit belongs in the School of Engineering tracker. Nothing stored in Firebase was touched: all three
+      are worked out from the existing records each time the page loads.</p>
+    </div>
     <div class="audit-item">
       <strong>Settings now accepts Firebase's config exactly as copied</strong><span class="tag">Fixed</span>
       <p>Firebase Console shows the config as a JavaScript snippet, not JSON — unquoted keys, often still
@@ -3311,7 +3410,8 @@ function renderAuditView() {
       mutually exclusive (a 3.80 is President's, not also Dean's) and are judged on the GPA as displayed.
       Termination triggers are flagged per student (a column in the intake table, a card on the student page,
       and both exports): GPA below 2.00 for 3 consecutive semesters, or the same subject failed in 3 different
-      semesters. "Pending subjects" and "Repeats needed" are replaced by the resit/retake lists, and the batch
+      semesters (this second rule has since been replaced by the retake and candidature rules — see the
+      termination note at the top). "Pending subjects" and "Repeats needed" are replaced by the resit/retake lists, and the batch
       header now shows the number of <em>students</em> requiring retake and awaiting resit.</p>
     </div>
     <div class="audit-item">
@@ -5371,7 +5471,7 @@ function exportExcel() {
     // Graduated students are still included; only withdrawn is dropped.
     const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn');
     const rows = students.map(s => {
-      const sum = computeStudentSummary(s.records);
+      const sum = computeStudentSummary(s.records, undefined, { status: s.status });
       const row = {
         "Student's Name": s.name, 'Student ID': s.studentId,
         'Status': STATUS_LABEL[s.status] || 'Active',
@@ -5392,6 +5492,7 @@ function exportExcel() {
       row['Pending resit'] = sum.pendingResitSubjects.join(', ');
       row['Pending retake'] = sum.pendingRetakeSubjects.join(', ');
       row['Termination trigger'] = sum.terminationTriggers.join('; ');
+      row['Termination warning'] = sum.terminationWarnings.join('; ');
       return row;
     });
     const ws = XLSX.utils.json_to_sheet(rows);
@@ -5445,11 +5546,12 @@ function exportPDF(batch) {
   const doc = new jsPDF({ orientation: 'landscape' });
   const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn');
   const rows = students.map(s => {
-    const sum = computeStudentSummary(s.records);
+    const sum = computeStudentSummary(s.records, undefined, { status: s.status });
     return [
       s.name, s.studentId, STATUS_LABEL[s.status] || 'Active', sum.totalCumGradePoint, sum.totalCumGradePointExclRepeat,
       sum.totalCumCt, sum.totalCumCtExclRepeat, sum.cgpaTemporary ?? '–', sum.cgpaFinal ?? '–',
       sum.eligibility, sum.pendingResitSubjects.join(', ') || '–', sum.pendingRetakeSubjects.join(', ') || '–', sum.terminationTriggers.join('; ') || '–',
+      sum.terminationWarnings.join('; ') || '–',
     ];
   });
   doc.setFontSize(14);
@@ -5458,7 +5560,7 @@ function exportPDF(batch) {
   doc.text(`Generated ${new Date().toLocaleDateString()} · withdrawn students excluded`, 14, 21);
   doc.autoTable({
     startY: 26,
-    head: [['Name', 'Student ID', 'Status', 'Total Cum GP', 'Total Cum GP (excl. repeat)', 'Total Cum Ct', 'Total Cum Ct (excl. repeat)', 'CGPA Temp', 'CGPA Final', 'Eligibility', 'Pending resit', 'Pending retake', 'Termination trigger']],
+    head: [['Name', 'Student ID', 'Status', 'Total Cum GP', 'Total Cum GP (excl. repeat)', 'Total Cum Ct', 'Total Cum Ct (excl. repeat)', 'CGPA Temp', 'CGPA Final', 'Eligibility', 'Pending resit', 'Pending retake', 'Termination trigger', 'Termination warning']],
     body: rows,
     styles: { fontSize: 7 },
     headStyles: { fillColor: [217, 234, 211], textColor: [28, 43, 69] },
