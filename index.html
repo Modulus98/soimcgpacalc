@@ -2043,9 +2043,12 @@ const Store = {
   // groups as they come up.
   subjectAlternativeGroups: [[ 'MPU2212', 'MPU2222' ]],
 
+  // Firestore refuses a list inside a list, so each group is stored as an
+  // object ({ codes: [...] }) rather than as a bare array of codes. Saving
+  // [[a, b], [c, d]] directly failed with "Nested arrays are not supported".
   async setSubjectAlternativeGroups(groups) {
     if (this.mode === 'firestore') {
-      await this.db.collection('config').doc('subjectAlternatives').set({ groups });
+      await this.db.collection('config').doc('subjectAlternatives').set({ groups: groups.map(codes => ({ codes })) });
     } else {
       localStorage.setItem('soim_subject_alternative_groups', JSON.stringify(groups));
       this.subjectAlternativeGroups = groups;
@@ -2061,7 +2064,11 @@ const Store = {
         const data = snap.exists ? (snap.data() || {}) : {};
         // No document yet on a fresh project: keep the seeded default
         // rather than clearing it to empty.
-        if (snap.exists) this.subjectAlternativeGroups = data.groups || [];
+        if (snap.exists) {
+          this.subjectAlternativeGroups = (data.groups || [])
+            .map(g => Array.isArray(g) ? g : (g && Array.isArray(g.codes) ? g.codes : []))
+            .filter(g => g.length > 1);
+        }
         this._notify();
       },
       (err) => console.error('Firestore subject-alternatives listen failed', err)
@@ -4699,7 +4706,9 @@ document.addEventListener('DOMContentLoaded', () => {
       render();
     } catch (err) {
       console.error('Save subject alternatives failed', err);
-      showToast('Could not save — check your Firestore rules and connection.', true);
+      showToast(err && err.code === 'permission-denied'
+        ? 'Firestore refused this save — publish the latest firestore.rules (Settings has a Copy rules button), then try again.'
+        : `Could not save: ${(err && err.message) || 'check your connection'}`, true);
     }
   });
   document.querySelectorAll('[data-close-modal]').forEach(el =>
