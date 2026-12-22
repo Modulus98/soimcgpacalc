@@ -414,6 +414,9 @@ table.data tbody tr.clickable { cursor: pointer; }
 .pill.warn { background: var(--warn-soft); color: var(--warn); }
 .pill.neutral { background: #e7e3d8; color: var(--muted); }
 .pill.gold { background: var(--gold-soft); color: var(--gold); }
+.pill.terminated { background: var(--warn); color: #fff; }
+.term-reason { display:block; margin-bottom:2px; white-space:normal; border-radius:10px; }
+.term-actions { margin-top:6px; }
 
 /* ---------- Inline table edit ---------- */
 
@@ -777,6 +780,7 @@ tr.row-aside td .pill, tr.row-aside td button { opacity: 0.75; }
             <option value="all">All statuses</option>
             <option value="withdrawn">Withdrawn only</option>
             <option value="graduated">Graduated only</option>
+            <option value="terminated">Terminated only</option>
           </select>
         </div>
       </div>
@@ -807,6 +811,7 @@ tr.row-aside td .pill, tr.row-aside td button { opacity: 0.75; }
             <option value="active">Active</option>
             <option value="withdrawn">Withdrawn</option>
             <option value="graduated">Graduated</option>
+            <option value="terminated">Terminated</option>
           </select>
         </div>
       </div>
@@ -1078,6 +1083,21 @@ service cloud.firestore {
   </div>
 </div>
 
+<div class="modal-backdrop" id="terminate-modal">
+  <div class="modal" style="position:relative">
+    <button class="modal-close" data-close-modal>&times;</button>
+    <h3>Terminate student</h3>
+    <p id="terminate-who" style="margin:0 0 10px"></p>
+    <div id="terminate-reasons"></div>
+    <p class="note" style="margin-top:12px">The status becomes <strong>Terminated</strong>. The student leaves the Active list,
+    the Excel and PDF exports and the performance lists, and the reasons above are kept with today's date. No result is
+    changed or deleted, and <strong>Reinstate</strong> on the student's page (or Undo straight afterwards) puts the status back.</p>
+    <div class="modal-actions">
+      <button class="btn" data-close-modal>Cancel</button>
+      <button class="btn danger" id="terminate-confirm">Terminate student</button>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.13.1/firebase-app-compat.min.js"></script>
@@ -1636,10 +1656,10 @@ function computeStudentSummary(allRecords, config = ENGINE_CONFIG, ctx = {}) {
 
   // III. Maximum candidature: twice the normal programme length, counted in
   // terms from the intake term. Not applied to a student who has already
-  // finished (eligible or graduated) or withdrawn — there is nothing left to
+  // finished (eligible or graduated), withdrawn or terminated — there is nothing left to
   // exceed. Measured from today (or ctx.now), so it only ever appears once the
   // calendar passes the limit; it reads no stored field and writes nothing.
-  if (records.length && eligibility !== 'Eligible' && ctx.status !== 'withdrawn' && ctx.status !== 'graduated') {
+  if (records.length && eligibility !== 'Eligible' && ctx.status !== 'withdrawn' && ctx.status !== 'graduated' && ctx.status !== 'terminated') {
     const lim = getCandidatureLimit(records[0].batch, config);
     if (lim) {
       const now = ctx.now || new Date();
@@ -1681,7 +1701,8 @@ const MAX_SEMESTER = 7;
 const Store = {
   mode: 'local', // 'local' | 'firestore'
   records: [],   // raw result records, each with a stable `id`
-  statuses: {},  // { [studentId]: 'active' | 'withdrawn' | 'graduated' }
+  statuses: {},  // { [studentId]: 'active' | 'withdrawn' | 'graduated' | 'terminated' }
+  statusMeta: {}, // { [studentId]: { terminatedAt, terminationReasons } } — only for 'terminated'
   subjectMappings: [], // [{ id, oldCode, newCode, newCreditHour, note }] — see resolveSubjectMapping
   db: null,
   unsubRecords: null,
@@ -1726,6 +1747,10 @@ const Store = {
     }
     const savedStatuses = localStorage.getItem('soim_local_statuses');
     this.statuses = savedStatuses ? JSON.parse(savedStatuses) : {};
+    let parsedStatusMeta = null;
+    const savedStatusMeta = localStorage.getItem('soim_local_status_meta');
+    if (savedStatusMeta) { try { parsedStatusMeta = JSON.parse(savedStatusMeta); } catch (e) {} }
+    this.statusMeta = parsedStatusMeta || {};
     const savedMappings = localStorage.getItem('soim_local_mappings');
     this.subjectMappings = savedMappings ? JSON.parse(savedMappings) : [];
     // Always set explicitly (never "leave whatever it was") — connectFirebase
@@ -1749,6 +1774,7 @@ const Store = {
   },
   _saveLocalStatuses() {
     localStorage.setItem('soim_local_statuses', JSON.stringify(this.statuses));
+    localStorage.setItem('soim_local_status_meta', JSON.stringify(this.statusMeta));
   },
   _saveLocalMappings() {
     localStorage.setItem('soim_local_mappings', JSON.stringify(this.subjectMappings));
@@ -1783,7 +1809,17 @@ const Store = {
     this.unsubStatuses = this.db.collection('students').onSnapshot(
       (snap) => {
         this.statuses = {};
-        snap.docs.forEach(d => { this.statuses[d.id] = (d.data() || {}).status || 'active'; });
+        this.statusMeta = {};
+        snap.docs.forEach(d => {
+          const data = d.data() || {};
+          this.statuses[d.id] = data.status || 'active';
+          if (data.status === 'terminated') {
+            this.statusMeta[d.id] = {
+              terminatedAt: data.terminatedAt || null,
+              terminationReasons: Array.isArray(data.terminationReasons) ? data.terminationReasons : [],
+            };
+          }
+        });
         this._notify();
       },
       (err) => console.error('Firestore statuses listen failed', err)
@@ -1807,6 +1843,7 @@ const Store = {
     if (this.unsubArchivedBatches) { this.unsubArchivedBatches(); this.unsubArchivedBatches = null; }
     this.records = [];
     this.statuses = {};
+    this.statusMeta = {};
     this.subjectMappings = [];
     this.rolesAdmins = [];
     this.rolesViewers = [];
@@ -1885,11 +1922,29 @@ const Store = {
 
   getStatus(studentId) { return this.statuses[studentId] || 'active'; },
 
-  async setStatus(studentId, status) {
+  getStatusMeta(studentId) { return this.statusMeta[studentId] || null; },
+
+  // meta is only used for 'terminated': { terminatedAt (ISO), terminationReasons [] }.
+  // Moving a student to any other status clears that record again. Only the
+  // student's status document is written; no result record is ever touched.
+  async setStatus(studentId, status, meta) {
+    const terminating = status === 'terminated';
+    const terminationRecord = terminating ? {
+      terminatedAt: (meta && meta.terminatedAt) || new Date().toISOString(),
+      terminationReasons: (meta && Array.isArray(meta.terminationReasons)) ? meta.terminationReasons : [],
+    } : null;
     if (this.mode === 'firestore') {
-      await this.db.collection('students').doc(studentId).set({ status }, { merge: true });
+      const payload = { status };
+      if (terminating) {
+        Object.assign(payload, terminationRecord);
+      } else if (this.statusMeta[studentId]) {
+        payload.terminatedAt = firebase.firestore.FieldValue.delete();
+        payload.terminationReasons = firebase.firestore.FieldValue.delete();
+      }
+      await this.db.collection('students').doc(studentId).set(payload, { merge: true });
     } else {
       this.statuses[studentId] = status;
+      if (terminating) this.statusMeta[studentId] = terminationRecord; else delete this.statusMeta[studentId];
       this._saveLocalStatuses();
       this._notify();
     }
@@ -2245,10 +2300,111 @@ function getStudentsInBatch(batch) {
   return [...byId.values()].sort((a, b) => a.studentId.localeCompare(b.studentId));
 }
 
-const STATUS_LABEL = { active: 'Active', withdrawn: 'Withdrawn', graduated: 'Graduated' };
-const STATUS_PILL_CLASS = { active: 'good', withdrawn: 'neutral', graduated: 'gold' };
+const STATUS_LABEL = { active: 'Active', withdrawn: 'Withdrawn', graduated: 'Graduated', terminated: 'Terminated' };
+const STATUS_PILL_CLASS = { active: 'good', withdrawn: 'neutral', graduated: 'gold', terminated: 'terminated' };
 function statusPill(status) {
   return `<span class="pill ${STATUS_PILL_CLASS[status] || 'good'}">${STATUS_LABEL[status] || 'Active'}</span>`;
+}
+
+// ---------------------------------------------------------------------------
+// TERMINATION — the Terminate button and the Terminated status
+// ---------------------------------------------------------------------------
+// The button appears (admins only) next to a student's termination trigger,
+// in the intake table and on the student's page. It asks for confirmation,
+// then sets the status to Terminated and keeps the date and the reasons that
+// were flagged at that moment. Only the student's status document is written;
+// no result record is touched, and Reinstate / Undo reverse it completely.
+function formatTerminationDate(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function studentNameById(studentId) {
+  const r = getStudentRecords(studentId)[0];
+  return r ? r.name : studentId;
+}
+
+let terminatingStudentId = null;
+
+function openTerminateModal(studentId) {
+  if (!isAdmin()) return;
+  const records = getStudentRecords(studentId);
+  if (!records.length) return;
+  const status = Store.getStatus(studentId);
+  if (status === 'terminated') return;
+  const triggers = computeStudentSummary(records, undefined, { status }).terminationTriggers;
+  terminatingStudentId = studentId;
+  document.getElementById('terminate-who').innerHTML =
+    `<strong>${escapeHtml(records[0].name)}</strong> · ${escapeHtml(studentId)} · ${escapeHtml(records[0].batch)}`;
+  document.getElementById('terminate-reasons').innerHTML = triggers.length
+    ? `<div style="margin-bottom:6px;font-size:0.82rem;color:var(--muted)">Termination trigger${triggers.length === 1 ? '' : 's'} flagged:</div>`
+      + triggers.map(t => `<span class="pill warn term-reason">⚠ ${escapeHtml(t)}</span>`).join('')
+    : `<span class="pill gold term-reason">No termination trigger is flagged for this student right now. Terminate only if there is another ground (the regulation also allows non-academic reasons).</span>`;
+  document.getElementById('terminate-modal').classList.add('open');
+}
+
+async function confirmTerminate() {
+  const studentId = terminatingStudentId;
+  if (!studentId || !isAdmin()) return;
+  const records = getStudentRecords(studentId);
+  if (!records.length) return;
+  const name = records[0].name;
+  const prevStatus = Store.getStatus(studentId);
+  const prevMeta = Store.getStatusMeta(studentId);
+  // The reasons are read again here, at the moment of termination.
+  const reasons = computeStudentSummary(records, undefined, { status: prevStatus }).terminationTriggers;
+  const btn = document.getElementById('terminate-confirm');
+  btn.disabled = true;
+  try {
+    await Store.setStatus(studentId, 'terminated', { terminatedAt: new Date().toISOString(), terminationReasons: reasons });
+    document.getElementById('terminate-modal').classList.remove('open');
+    terminatingStudentId = null;
+    setUndoableAction(`terminated ${name}`, async () => { await Store.setStatus(studentId, prevStatus, prevMeta); });
+    showToast(`${name} is now Terminated.`);
+    render();
+  } catch (err) {
+    console.error('Terminate failed', err);
+    showToast('Could not terminate — check your Firestore rules and connection.', true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function reinstateStudent(studentId, toStatus = 'active') {
+  if (!isAdmin()) return false;
+  const name = studentNameById(studentId);
+  const prevMeta = Store.getStatusMeta(studentId);
+  if (!confirm(`Reinstate ${name} as ${STATUS_LABEL[toStatus]}?\n\nThe termination record (date and reasons) is cleared. No result is changed.`)) return false;
+  try {
+    await Store.setStatus(studentId, toStatus);
+    setUndoableAction(`reinstated ${name}`, async () => { await Store.setStatus(studentId, 'terminated', prevMeta); });
+    showToast(`${name} reinstated as ${STATUS_LABEL[toStatus]}.`);
+    render();
+    return true;
+  } catch (err) {
+    console.error('Reinstate failed', err);
+    showToast('Could not reinstate — check your Firestore rules and connection.', true);
+    return false;
+  }
+}
+
+// The Termination column of the intake table. Active students with a trigger
+// get the Terminate button; terminated students show the reasons kept at the
+// time (the live triggers no longer matter once the decision is made).
+function renderTerminationCell(r) {
+  const s = r.summary;
+  if (r.status === 'terminated') {
+    const meta = Store.getStatusMeta(r.studentId);
+    const when = meta && meta.terminatedAt ? formatTerminationDate(meta.terminatedAt) : '';
+    const reasons = meta && meta.terminationReasons && meta.terminationReasons.length ? meta.terminationReasons : ['No automatic trigger recorded'];
+    return (when ? `<div style="margin-bottom:3px;font-size:0.78rem;color:var(--muted)">Terminated ${escapeHtml(when)}</div>` : '')
+      + reasons.map(t => `<span class="pill neutral term-reason">${escapeHtml(t)}</span>`).join('');
+  }
+  if (!s.terminationTriggers.length && !s.terminationWarnings.length) return '–';
+  return s.terminationTriggers.map(t => `<span class="pill warn term-reason">⚠ ${escapeHtml(t)}</span>`).join('')
+    + s.terminationWarnings.map(t => `<span class="pill gold term-reason">• Watch: ${escapeHtml(t)}</span>`).join('')
+    + (isAdmin() && r.status === 'active' && s.terminationTriggers.length
+      ? `<div class="term-actions" data-no-nav="1"><button class="btn small danger" data-terminate="${escapeHtml(r.studentId)}">Terminate</button></div>` : '');
 }
 
 function getStudentRecords(studentId) {
@@ -2603,10 +2759,7 @@ function renderIntakeView() {
       <td>${pill}</td>
       <td>${s.pendingResitSubjects.length ? escapeHtml(s.pendingResitSubjects.join(', ')) : '–'}</td>
       <td>${s.pendingRetakeSubjects.length ? escapeHtml(s.pendingRetakeSubjects.join(', ')) : '–'}</td>
-      <td>${(s.terminationTriggers.length || s.terminationWarnings.length)
-        ? s.terminationTriggers.map(t => `<span class="pill warn" style="display:block;margin-bottom:2px;white-space:normal;border-radius:10px">⚠ ${escapeHtml(t)}</span>`).join('')
-          + s.terminationWarnings.map(t => `<span class="pill gold" style="display:block;margin-bottom:2px;white-space:normal;border-radius:10px">• Watch: ${escapeHtml(t)}</span>`).join('')
-        : '–'}</td>
+      <td>${renderTerminationCell(r)}</td>
       <td>${yetToTake.length ? `<div class="cell-scroll" title="${yetToTake.length} subjects">${escapeHtml(yetToTake.join(', '))}</div>` : '–'}</td>
     </tr>`;
   }).join('');
@@ -2648,6 +2801,10 @@ function renderIntakeView() {
       if (e.target.closest('[data-no-nav]')) return;
       setView('student', { studentId: tr.dataset.student });
     });
+  });
+
+  document.querySelectorAll('#intake-table [data-terminate]').forEach(b => {
+    b.addEventListener('click', (e) => { e.stopPropagation(); openTerminateModal(b.dataset.terminate); });
   });
 
   if (isAdmin()) {
@@ -2698,9 +2855,18 @@ function renderStudentView() {
   statusSelect.value = Store.getStatus(state.studentId);
   statusSelect.disabled = !isAdmin();
   statusSelect.onchange = async () => {
+    const next = statusSelect.value;
+    const current = Store.getStatus(state.studentId);
+    // Terminating and reinstating always go through their own confirmation.
+    if (next === 'terminated') { statusSelect.value = current; openTerminateModal(state.studentId); return; }
+    if (current === 'terminated') {
+      statusSelect.value = 'terminated';
+      await reinstateStudent(state.studentId, next);
+      return;
+    }
     try {
-      await Store.setStatus(state.studentId, statusSelect.value);
-      showToast(`Marked ${name} as ${STATUS_LABEL[statusSelect.value]}.`);
+      await Store.setStatus(state.studentId, next);
+      showToast(`Marked ${name} as ${STATUS_LABEL[next]}.`);
       render();
     } catch (err) {
       console.error('Status update failed', err);
@@ -2719,6 +2885,23 @@ function renderStudentView() {
 
   const yetToTake = getSubjectsYetToTake(state.studentId);
 
+  const studentStatus = Store.getStatus(state.studentId);
+  const termMeta = Store.getStatusMeta(state.studentId);
+  let terminationCards = '';
+  if (studentStatus === 'terminated') {
+    const when = termMeta && termMeta.terminatedAt ? formatTerminationDate(termMeta.terminatedAt) : '';
+    const why = termMeta && termMeta.terminationReasons && termMeta.terminationReasons.length
+      ? termMeta.terminationReasons.map(escapeHtml).join('<br>') : 'Terminated manually — no automatic trigger was flagged.';
+    terminationCards = `<div class="stat-card" style="border-color:var(--warn)"><div class="label" style="color:var(--warn)">Terminated${when ? ' on ' + escapeHtml(when) : ''}</div><div class="value" style="font-size:0.95rem;line-height:1.35">${why}</div>${isAdmin() ? '<div class="term-actions"><button class="btn small" id="reinstate-student-btn">Reinstate</button></div>' : ''}</div>`;
+  } else {
+    if (s.terminationTriggers.length) {
+      terminationCards += `<div class="stat-card" style="border-color:var(--warn)"><div class="label" style="color:var(--warn)">⚠ Termination trigger</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationTriggers.map(escapeHtml).join('<br>')}</div>${isAdmin() && studentStatus === 'active' ? '<div class="term-actions"><button class="btn small danger" id="terminate-student-btn">Terminate student</button></div>' : ''}</div>`;
+    }
+    if (s.terminationWarnings.length) {
+      terminationCards += `<div class="stat-card" style="border-color:var(--gold)"><div class="label" style="color:var(--gold)">• Termination watch</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationWarnings.map(escapeHtml).join('<br>')}</div></div>`;
+    }
+  }
+
   document.getElementById('student-stats').innerHTML = `
     <div class="stat-card"><div class="label">CGPA (Final)</div><div class="value">${s.cgpaFinal ?? '–'}</div></div>
     <div class="stat-card"><div class="label">CGPA (Temporary)</div><div class="value">${s.cgpaTemporary ?? '–'}</div></div>
@@ -2727,9 +2910,13 @@ function renderStudentView() {
     <div class="stat-card"><div class="label">Subjects pending retake</div><div class="value">${s.pendingRetakeSubjects.length}${s.pendingRetakeSubjects.length ? ' — ' + s.pendingRetakeSubjects.join(', ') : ''}</div></div>
     <div class="stat-card"><div class="label">Subjects sat more than once</div><div class="value">${multiAttemptSubjects.length}${multiAttemptSubjects.length ? ' — ' + multiAttemptSubjects.join(', ') : ''}</div></div>
     <div class="stat-card"><div class="label">Subjects yet to be taken</div><div class="value">${yetToTake.length}</div>${yetToTake.length ? `<div class="stat-list" tabindex="0">${yetToTake.map(escapeHtml).join(', ')}</div>` : ''}</div>
-    ${s.terminationTriggers.length ? `<div class="stat-card" style="border-color:var(--warn)"><div class="label" style="color:var(--warn)">⚠ Termination trigger</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationTriggers.map(escapeHtml).join('<br>')}</div></div>` : ''}
-    ${s.terminationWarnings.length ? `<div class="stat-card" style="border-color:var(--gold)"><div class="label" style="color:var(--gold)">• Termination watch</div><div class="value" style="font-size:0.95rem;line-height:1.35">${s.terminationWarnings.map(escapeHtml).join('<br>')}</div></div>` : ''}
+    ${terminationCards}
   `;
+
+  const terminateBtn = document.getElementById('terminate-student-btn');
+  if (terminateBtn) terminateBtn.onclick = () => openTerminateModal(state.studentId);
+  const reinstateBtn = document.getElementById('reinstate-student-btn');
+  if (reinstateBtn) reinstateBtn.onclick = () => reinstateStudent(state.studentId, 'active');
 
   // Grouped by semester, each group closed by a GPA line built from the
   // rows marked "Yes" in the In sem GPA column — so the semester GPA can be
@@ -3020,6 +3207,19 @@ function renderAuditView() {
     </div>` : '';
   document.getElementById('audit-list').innerHTML = attentionHtml + `
     <div class="audit-item">
+      <strong>Terminate button and Terminated status</strong><span class="tag">New</span>
+      <p>An admin now sees a <em>Terminate</em> button beside a student's termination trigger, in the intake table and on the
+      student's page (only for Active students who have a trigger, not for a watch warning). It opens a confirmation that
+      lists the flagged reason(s); on confirming, the status becomes <strong>Terminated</strong> and the reasons are kept
+      with the date. A terminated student leaves the default Active view (find them with <em>Show &rarr; Terminated only</em>),
+      the Excel and PDF exports and the Active / Active &amp; graduated performance lists, the same as Withdrawn. Their
+      student page shows when and why, with a <em>Reinstate</em> button; Undo works straight after either action. Choosing
+      Terminated in the status dropdown goes through the same confirmation, which also allows a non-academic ground when no
+      trigger is flagged. Only the student's status document is written (status, date, reasons): no result is changed or
+      deleted. Bulk status changes can reinstate but not terminate, and the termination rules are not applied to a
+      student who is already Terminated.</p>
+    </div>
+    <div class="audit-item">
       <strong>A second attempt that fails again now removes the earlier attempt's grade points</strong><span class="tag">Fixed</span>
       <p>Only the <em>latest</em> sitting of a subject counts toward CGPA (Temporary). That was already true when the
       second attempt cleared the subject; it is now also true when it <em>failed again</em>. The earlier attempt's grade
@@ -3043,8 +3243,8 @@ function renderAuditView() {
       (intake table, student page, both exports) saying one more failed retake triggers termination.
       <strong>III.</strong> Exceeding the maximum candidature: twice the programme length, which is 2 years for
       business studies so 4 years, counted from the intake term on the January / June / October calendar
-      (12 semesters). It is measured from today's date, is not applied to students who are eligible, Graduated
-      or Withdrawn, and does not read or change any stored field. For engineering (2.5 years, so 5 years) the
+      (12 semesters). It is measured from today's date, is not applied to students who are eligible, Graduated,
+      Withdrawn or Terminated, and does not read or change any stored field. For engineering (2.5 years, so 5 years) the
       limit belongs in the School of Engineering tracker. Nothing stored in Firebase was touched: all three
       are worked out from the existing records each time the page loads.</p>
     </div>
@@ -3901,7 +4101,7 @@ function perfStatusAllows(status) {
   const st = status || 'active';
   if (perfState.status === 'all') return true;
   if (perfState.status === 'active') return st === 'active';
-  return st !== 'withdrawn'; // 'current': active + graduated — past semesters of graduates still belong in the lists
+  return st !== 'withdrawn' && st !== 'terminated'; // 'current': active + graduated — past semesters of graduates still belong in the lists
 }
 function perfBaseEntries() {
   const q = perfState.search.trim().toLowerCase();
@@ -3992,7 +4192,7 @@ function perfControlsHtml() {
     <div class="field"><label for="perf-status">Show</label><select id="perf-status">
       <option value="current"${perfState.status === 'current' ? ' selected' : ''}>Active &amp; graduated</option>
       <option value="active"${perfState.status === 'active' ? ' selected' : ''}>Active only</option>
-      <option value="all"${perfState.status === 'all' ? ' selected' : ''}>All, incl. withdrawn</option></select></div>
+      <option value="all"${perfState.status === 'all' ? ' selected' : ''}>All, incl. withdrawn &amp; terminated</option></select></div>
     <div class="field grow"><label for="perf-search">Search</label><input id="perf-search" type="search" placeholder="Name or student ID" value="${escapeHtml(perfState.search)}"></div>
     <div class="perf-actions"><button class="btn small" id="perf-xlsx">Download Excel</button><button class="btn small" id="perf-pdf">Download PDF</button></div>`;
 }
@@ -4065,7 +4265,7 @@ function perfExportRow({ g, e }, list) {
   return row;
 }
 function perfFilterSummary() {
-  const status = { current: 'active & graduated students', active: 'active students only', all: 'all students incl. withdrawn' }[perfState.status];
+  const status = { current: 'active & graduated students', active: 'active students only', all: 'all students incl. withdrawn & terminated' }[perfState.status];
   return `${perfState.pick === 'all' ? 'All semesters' : perfGroupLabel(perfState.pick)} \u00B7 ${perfState.batch === 'all' ? 'all intakes' : perfState.batch} \u00B7 ${status}${perfState.search.trim() ? ` \u00B7 search "${perfState.search.trim()}"` : ''}`;
 }
 function perfFileStem() {
@@ -4372,7 +4572,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const status = document.getElementById('bulk-status-select').value;
     const ids = [...selectedStudentIds];
     if (!ids.length) return;
-    if (status !== 'active' && !confirm(`Mark ${ids.length} student${ids.length === 1 ? '' : 's'} as ${STATUS_LABEL[status]}?`)) return;
+    const terminatedCount = ids.filter(id => Store.getStatus(id) === 'terminated').length;
+    const reinstateNote = terminatedCount ? `\n\n${terminatedCount} of them ${terminatedCount === 1 ? 'is' : 'are'} Terminated; this removes the termination record (date and reasons).` : '';
+    if ((status !== 'active' || terminatedCount) && !confirm(`Mark ${ids.length} student${ids.length === 1 ? '' : 's'} as ${STATUS_LABEL[status]}?${reinstateNote}`)) return;
     let done = 0, failed = 0;
     for (const id of ids) {
       try { await Store.setStatus(id, status); done++; } catch (e) { failed++; }
@@ -4466,6 +4668,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   document.querySelectorAll('[data-close-modal]').forEach(el =>
     el.addEventListener('click', () => el.closest('.modal-backdrop').classList.remove('open')));
+  document.getElementById('terminate-confirm').addEventListener('click', confirmTerminate);
 
   const pdfModal = document.getElementById('pdf-import-modal');
   document.getElementById('open-pdf-import').addEventListener('click', () => {
@@ -5511,7 +5714,7 @@ function exportExcel() {
     // Withdrawn students are excluded here — their results are no longer
     // significant once withdrawn, matching the default on-screen view.
     // Graduated students are still included; only withdrawn is dropped.
-    const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn');
+    const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn' && s.status !== 'terminated');
     const rows = students.map(s => {
       const sum = computeStudentSummary(s.records, undefined, { status: s.status });
       const row = {
@@ -5590,7 +5793,7 @@ function styleHeaderRow(ws, colCount) {
 function exportPDF(batch) {
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation: 'landscape' });
-  const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn');
+  const students = getStudentsInBatch(batch).filter(s => s.status !== 'withdrawn' && s.status !== 'terminated');
   const rows = students.map(s => {
     const sum = computeStudentSummary(s.records, undefined, { status: s.status });
     return [
@@ -5603,7 +5806,7 @@ function exportPDF(batch) {
   doc.setFontSize(14);
   doc.text(`SoIM CGPA Tracking — ${batch}`, 14, 15);
   doc.setFontSize(9);
-  doc.text(`Generated ${new Date().toLocaleDateString()} · withdrawn students excluded`, 14, 21);
+  doc.text(`Generated ${new Date().toLocaleDateString()} · withdrawn and terminated students excluded`, 14, 21);
   doc.autoTable({
     startY: 26,
     head: [['Name', 'Student ID', 'Status', 'Total Cum GP', 'Total Cum GP (excl. repeat)', 'Total Cum Ct', 'Total Cum Ct (excl. repeat)', 'CGPA Temp', 'CGPA Final', 'Eligibility', 'Pending resit', 'Pending retake', 'Termination trigger', 'Termination warning']],
