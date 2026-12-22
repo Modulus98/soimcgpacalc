@@ -1456,33 +1456,49 @@ function computeStudentSummary(allRecords, config = ENGINE_CONFIG, ctx = {}) {
     const last = [...atts].sort(compareSittings).pop();
     resolvedDeduction += sum(atts, 'creditHour') - last.creditHour;
   }
-  // AUTOMATIC NETTING. A retake that clears a subject removes the earlier
-  // failed attempt's grade points by itself — it must never depend on someone
+  // AUTOMATIC NETTING. Only the LATEST sitting of a subject counts toward CGPA
+  // (Temporary): when a student sits a subject again, the earlier failed
+  // attempts' grade points and credit hours come off — whether the new sitting
+  // cleared the subject OR failed again — and it must never depend on someone
   // typing Removed GP. Historical and form/import-entered records carry that
   // netting explicitly (a nonzero removedGradePoints or a resolves flag), and
-  // those are left exactly as they are. This covers the rest: a subject with
-  // several sittings where NOTHING is netted explicitly and the last one, in
-  // logical order, is a clean pass — most often because the earlier fail was
-  // imported without its needs-retake flag, so the retake found nothing to
-  // net when it was entered. Its failed sittings' grade points come off CGPA
-  // (Temporary) and their credit hours off the count, exactly as an explicit
-  // netting would. A subject with ANY explicit netting is skipped entirely, so
-  // nothing can ever be netted twice. Nothing in the original data qualifies
-  // (all 45 multi-attempt subjects are netted explicitly).
+  // whatever they already net is left exactly as it is. This covers the rest:
+  //  - a subject with several sittings where NOTHING is netted explicitly —
+  //    the earlier fail was imported without its needs-retake flag, or it
+  //    scored 0 grade points (an E), so "removed 0" looks the same as "never
+  //    netted" and its credit hours stayed in the count when the second attempt
+  //    failed again;
+  //  - a longer chain where only SOME of the earlier attempts were netted (a
+  //    third sitting that failed again, say): the shortfall — earlier failed
+  //    grade points not yet removed — is netted too;
+  //  - a removal typed for MORE than the earlier attempts hold (typically the
+  //    new attempt's own points typed in by mistake, which would cancel the
+  //    latest result and leave the earlier one counted): only the earlier
+  //    attempts' points can be removed, so the excess is added back.
+  // A subject whose stored netting already matches the earlier failed attempts
+  // adds nothing (so nothing is ever netted twice), and one where a retake kept
+  // the higher earlier grade (keptHigherPriorGrade) is left to that rule.
+  // Nothing stored is changed; this is worked out each time.
   const autoNetById = {};
   let autoRemovedGP = 0;
   const scopeSet = new Set(gpaScope);
   for (const atts of Object.values(attemptsBySubject)) {
-    if (atts.length < 2 || atts.some(isResolved)) continue;
+    if (atts.length < 2 || atts.some(r => r.keptHigherPriorGrade === true)) continue;
     const ordered = [...atts].sort(compareSittings);
     const last = ordered[ordered.length - 1];
-    if (!scopeSet.has(last) || last.achievement === 'Fail' || last.needRetake === 1 || last.needRetake === true) continue;
+    if (!scopeSet.has(last)) continue;
     const superseded = ordered.slice(0, -1).filter(r => scopeSet.has(r) && (r.achievement === 'Fail' || r.needRetake === 1 || r.needRetake === true));
     if (!superseded.length) continue;
-    const gp = round2(sum(superseded, 'totalGradePoint'));
+    const explicit = atts.some(isResolved);
+    // Positive: earlier failed points still to come off. Negative: more was
+    // typed than the earlier attempts hold.
+    const gp = round2(sum(superseded, 'totalGradePoint') - (explicit ? sum(atts, 'removedGradePoints') : 0));
+    if (explicit && Math.abs(gp) < 0.005) continue;
     if (last.id != null) autoNetById[last.id] = gp;
     autoRemovedGP += gp;
-    resolvedDeduction += sum(superseded, 'creditHour');
+    // With explicit netting the credit hours of every earlier sitting are already
+    // deducted above; without it, deduct them here.
+    if (!explicit) resolvedDeduction += sum(superseded, 'creditHour');
   }
   const totalCumCt = sum(gpaScope, 'creditHour') - resolvedDeduction;
   const totalCumCtExclRepeat = sum(gpaScope.filter(countsTowardFinal), 'creditHour');
@@ -2856,7 +2872,14 @@ function renderRecordRow(r) {
       : `<td>${r.grade}${r.achievement ? `<br><span style="color:var(--muted);font-size:0.72rem">${r.achievement}</span>` : ''}</td><td>${r.gradePoint}</td><td>${r.totalGradePoint}</td>`}
     <td>${gpaStatusCell(isAside ? 'aside' : studentGpaStatus[r.id])}</td>
     <td>${!isAside && (isRetake || r.stillFailing) ? (studentPendingResit.has(r.subjectCode) ? 'Resit' : 'Yes') : '—'}</td>
-    <td>${round2(r.removedGradePoints || 0) ? round2(r.removedGradePoints) : (studentAutoNet[r.id] != null ? `<span title="Netted automatically: this sitting cleared the subject, so the earlier failed attempt's grade points no longer count toward CGPA (Temporary).">${studentAutoNet[r.id]} <span class="auto-tag">auto</span></span>` : '—')}</td>
+    <td>${(() => {
+      const typed = round2(r.removedGradePoints || 0), auto = studentAutoNet[r.id];
+      const autoTitle = auto < 0
+        ? "Adjusted automatically: the Removed GP typed on this subject is more than the earlier failed attempt(s) hold. Only an earlier attempt's grade points can be removed, so the excess is added back and the latest attempt counts."
+        : "Netted automatically: this later sitting replaces the earlier failed attempt, so that attempt's grade points and credit hours no longer count toward CGPA (Temporary).";
+      const autoHtml = auto != null ? `<span title="${autoTitle}">${typed && auto > 0 ? '+' : ''}${auto} <span class="auto-tag">auto</span></span>` : '';
+      return typed ? `${typed}${autoHtml ? ' ' + autoHtml : ''}` : (autoHtml || '\u2014');
+    })()}</td>
     <td class="row-actions">${isAdmin() ? `
       <button class="btn small" data-edit="${r.id}">Edit</button>
       <button class="btn small danger" data-del="${r.id}">Remove</button>` : ''}
@@ -2996,6 +3019,19 @@ function renderAuditView() {
       ${isAdmin() ? `<p style="margin-top:10px"><button class="btn small primary" id="mark-all-retake">Mark all ${unflagged.length} as needing retake</button></p>` : '<p class="note">An admin can mark these.</p>'}
     </div>` : '';
   document.getElementById('audit-list').innerHTML = attentionHtml + `
+    <div class="audit-item">
+      <strong>A second attempt that fails again now removes the earlier attempt's grade points</strong><span class="tag">Fixed</span>
+      <p>Only the <em>latest</em> sitting of a subject counts toward CGPA (Temporary). That was already true when the
+      second attempt cleared the subject; it is now also true when it <em>failed again</em>. The earlier attempt's grade
+      points and its credit hours come off automatically, whether or not anyone typed a Removed GP. Before, a first
+      attempt that scored 0 points (an E) left its credit hours in the count, because &ldquo;removed 0&rdquo; looks the
+      same as &ldquo;never netted&rdquo;; a third sitting that failed again also left the second attempt counted. A
+      Removed GP typed for more than the earlier attempts hold (for example the new attempt's own points) now only removes
+      what they hold; the excess shows as a negative <span class="auto-tag">auto</span> beside it. Among the existing
+      students this changes only DBS2510002 (MGT2113): 27 credit hours become 24 and CGPA (Temporary) 1.80 becomes 2.03,
+      which is what the Excel workbook shows. A retake that kept the higher earlier grade is left to its own rule. Nothing
+      stored was changed: it is worked out each time the page loads.</p>
+    </div>
     <div class="audit-item">
       <strong>Termination triggers now follow the College regulation</strong><span class="tag">Changed</span>
       <p>The regulation gives three grounds, and the app now checks all three. <strong>I.</strong> GPA below 2.00
