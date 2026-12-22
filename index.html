@@ -1221,6 +1221,11 @@ const ENGINE_CONFIG = {
   // everything before DBS2601.
   mpuExclusionExtraBatches: ['DBS2601'],
   mpuExclusionStartsAtBatch: 2606,
+  // Curriculum revision: subject codes introduced with the October 2026 intake
+  // (DBS2610) belong to the new curriculum and apply from that intake onward
+  // only. "Subjects yet to be taken" is worked out separately for the two
+  // groups of batches, so a new code never shows up for an earlier batch.
+  newCurriculumStartsAtBatch: 2610,
   totalCreditsRequired: 90,
   // College regulation on termination of studies (any one, or a combination):
   //  I.   GPA below 2.0 for 3 consecutive semesters.
@@ -1257,6 +1262,13 @@ function getCandidatureLimit(batch, config = ENGINE_CONFIG) {
     intakeYear: 2000 + Number(m[2]),
     intakeMonth,
   };
+}
+
+// True for a batch on the new curriculum (DBS2610 and every later intake).
+function isNewCurriculumBatch(batch, config = ENGINE_CONFIG) {
+  if (config.newCurriculumStartsAtBatch == null) return false;
+  const match = String(batch || '').match(/(\d{4})$/);
+  return !!match && Number(match[1]) >= config.newCurriculumStartsAtBatch;
 }
 
 function shouldExcludeMPU(batch, config = ENGINE_CONFIG) {
@@ -2424,9 +2436,20 @@ function getStudentRecords(studentId) {
 // sat" as evidence it belongs to the curriculum — it still only knows
 // about a subject once someone, somewhere, has actually sat it; one
 // nobody across any batch has reached yet won't show up here either.
-function getFullCurriculum() {
+//
+// Scoped by curriculum: given a batch, only the batches on the same side of
+// the DBS2610 revision (see ENGINE_CONFIG.newCurriculumStartsAtBatch) count as
+// evidence. A code first used by DBS2610 therefore never appears for an earlier
+// batch, and a subject nobody on the new curriculum has sat does not appear for
+// a DBS2610 student. With no batch given, every batch counts (the old behaviour).
+function getFullCurriculum(batch) {
+  const scoped = batch !== undefined && ENGINE_CONFIG.newCurriculumStartsAtBatch != null;
+  const wantNew = scoped && isNewCurriculumBatch(batch);
   const codes = new Set();
-  for (const r of getDerivedRecords()) codes.add(r.subjectCode);
+  for (const r of getDerivedRecords()) {
+    if (scoped && isNewCurriculumBatch(r.batch) !== wantNew) continue;
+    codes.add(r.subjectCode);
+  }
   return [...codes].sort();
 }
 
@@ -2434,8 +2457,9 @@ function getFullCurriculum() {
 // distinct from "pending retake" (a subject they've sat and failed/
 // capped, still awaiting resolution). This is "hasn't sat it at all."
 function getSubjectsYetToTake(studentId) {
-  const curriculum = getFullCurriculum();
-  const attempted = new Set(getStudentRecords(studentId).map(r => r.subjectCode));
+  const studentRecords = getStudentRecords(studentId);
+  const curriculum = getFullCurriculum(studentRecords.length ? studentRecords[0].batch : undefined);
+  const attempted = new Set(studentRecords.map(r => r.subjectCode));
   let remaining = curriculum.filter(code => !attempted.has(code));
   // Alternative-subject groups (e.g. MPU2212/MPU2222 — either one
   // satisfies the requirement, not both): if the student has already
@@ -3206,6 +3230,18 @@ function renderAuditView() {
       ${isAdmin() ? `<p style="margin-top:10px"><button class="btn small primary" id="mark-all-retake">Mark all ${unflagged.length} as needing retake</button></p>` : '<p class="note">An admin can mark these.</p>'}
     </div>` : '';
   document.getElementById('audit-list').innerHTML = attentionHtml + `
+    <div class="audit-item">
+      <strong>New subject codes apply from the October 2026 intake (DBS2610) only</strong><span class="tag">Fixed</span>
+      <p><em>Subjects yet to be taken</em> is worked out from the subjects students have actually sat, so a code introduced
+      with the new curriculum used to appear for every earlier batch as well. It is now checked against the student's own
+      curriculum: a batch before DBS2610 only counts subjects sat by batches before DBS2610, and DBS2610 onward only counts
+      subjects sat by DBS2610 onward, so a subject that does not apply to a student's batch is left out. Nothing stored was
+      changed. A subject that students of an earlier batch have sat themselves (MPU2292, for example, was sat by DBS2401)
+      still counts for those batches; where two subjects are <em>either one</em>, list them together under Settings &rarr;
+      Subject alternatives and the pair then counts as one requirement. The cut-off is
+      <code>ENGINE_CONFIG.newCurriculumStartsAtBatch</code>. For a DBS2610 student the list can only name subjects that
+      someone in DBS2610 or later has sat so far, so it fills in as that intake's results arrive.</p>
+    </div>
     <div class="audit-item">
       <strong>Terminate button and Terminated status</strong><span class="tag">New</span>
       <p>An admin now sees a <em>Terminate</em> button beside a student's termination trigger, in the intake table and on the
