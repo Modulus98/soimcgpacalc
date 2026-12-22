@@ -2850,8 +2850,10 @@ function renderRecordRow(r) {
   return `<tr${isAside ? ' class="row-aside"' : ''}>
     <td>Sem ${r.semester}</td>
     <td>${escapeHtml(r.subjectCode)}${wasRemapped ? `<br><span style="color:var(--muted);font-size:0.72rem">was ${escapeHtml(r.originalSubjectCode)}${r.originalCreditHour ? `, ${r.originalCreditHour} ct hr` : ''}</span>` : ''}${attemptNote}</td>
-    <td>${r.creditHour}</td>
-    <td>${r.marks}</td><td>${r.grade}${r.achievement ? `<br><span style="color:var(--muted);font-size:0.72rem">${r.achievement}</span>` : ''}</td><td>${r.gradePoint}</td><td>${r.totalGradePoint}</td>
+    <td>${isAside ? '\u2014' : r.creditHour}</td>
+    <td>${r.marks}</td>${isAside
+      ? '<td title="Set aside: this absent entry is not an attempt, so it carries no grade or grade points.">\u2014</td><td>\u2014</td><td>\u2014</td>'
+      : `<td>${r.grade}${r.achievement ? `<br><span style="color:var(--muted);font-size:0.72rem">${r.achievement}</span>` : ''}</td><td>${r.gradePoint}</td><td>${r.totalGradePoint}</td>`}
     <td>${gpaStatusCell(isAside ? 'aside' : studentGpaStatus[r.id])}</td>
     <td>${!isAside && (isRetake || r.stillFailing) ? (studentPendingResit.has(r.subjectCode) ? 'Resit' : 'Yes') : '—'}</td>
     <td>${round2(r.removedGradePoints || 0) ? round2(r.removedGradePoints) : (studentAutoNet[r.id] != null ? `<span title="Netted automatically: this sitting cleared the subject, so the earlier failed attempt's grade points no longer count toward CGPA (Temporary).">${studentAutoNet[r.id]} <span class="auto-tag">auto</span></span>` : '—')}</td>
@@ -3230,6 +3232,10 @@ function renderAuditView() {
       the semester of the <em>missed</em> exam: the result counts in that semester's GPA. For an absent row the CMS marks
       ABSENT or DEFERRED, the import now says so; if the absence is accepted, Skip that row until the referral result
       arrives. Not available in bulk upload; use the Edit tick there.</p>
+      <p><strong>The absent entry no longer shows grade points.</strong> Its row stays on the student page (greyed, so
+      the history is visible) but shows a dash for credit, grade, grade point and total, and the Excel detail sheet lists
+      it with 0 credit hours and 0 grade points, so nobody adding up a column can count it by mistake. The GPA and CGPA
+      figures already left it out; this only changes what is displayed and exported.</p>
     </div>
     <div class="audit-item open">
       <strong>Intake table: the first columns stay in view when you scroll sideways</strong><span class="tag">Added</span>
@@ -5502,16 +5508,20 @@ function exportExcel() {
     // Detail sheet
     const detailRows = students.flatMap(s => { const sumForDetail = computeStudentSummary(s.records); const autoNet = sumForDetail.autoNetById, asideIds = sumForDetail.setAsideById; return s.records.map(r => {
       const attempt = getAttemptInfo(r.studentId, r);
+      // A set-aside absent entry is not an attempt: it is listed (so the history is
+      // visible) but carries no credit, grade or points, so adding up the sheet's
+      // columns gives the same totals as the app.
+      const aside = !!asideIds[r.id];
       return {
-        "Student's Name": r.name, 'Student ID': r.studentId, 'Required to Retake': r.needRetake,
-        'Removed Grade Points': r.removedGradePoints,
+        "Student's Name": r.name, 'Student ID': r.studentId, 'Required to Retake': aside ? 0 : r.needRetake,
+        'Removed Grade Points': aside ? 0 : r.removedGradePoints,
         // Netted by the system when a retake cleared the subject and nothing
         // was entered by hand — so this sheet still adds up to CGPA (Temporary).
         'Removed Grade Points (automatic)': autoNet[r.id] != null ? autoNet[r.id] : '',
         // A referral exam is the first real sitting; the absent entry it replaced is not an attempt.
         'Sitting Type': r.referral === true ? 'Referral exam' : (asideIds[r.id] ? 'Absent - set aside (referral taken)' : ''),
         'Sem': r.semester, 'Subject Code': r.subjectCode,
-        'Ct Hr': r.creditHour, 'Grade': r.grade, 'Total Grade Point': r.totalGradePoint,
+        'Ct Hr': aside ? 0 : r.creditHour, 'Grade': aside ? '\u2013' : r.grade, 'Total Grade Point': aside ? 0 : r.totalGradePoint,
         'Attempt': attempt.totalAttempts > 1 ? `${attempt.attemptNumber} of ${attempt.totalAttempts}` : '',
         'Originally Entered As': (r.originalSubjectCode !== r.subjectCode || r.originalCreditHour !== r.creditHour)
           ? `${r.originalSubjectCode}${r.originalCreditHour ? ` (${r.originalCreditHour} ct hr)` : ''}` : '',
